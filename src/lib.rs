@@ -389,13 +389,17 @@ mod tests {
         ast::{
             Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, OrderBy, OrderByExpr, Query,
             Select, SetExpr, Statement, TableFactor, ValueWithSpan, Visit, VisitMut, Visitor,
-            VisitorMut, visit_relations_mut, visit_statements_mut,
+            VisitorMut, visit_expressions, visit_expressions_mut, visit_relations_mut,
+            visit_statements_mut,
         },
         dialect::GenericDialect,
         parser::Parser,
     };
 
-    use super::{Walk, WalkMut, walk, walk_mut, walk_relations_mut, walk_statements_mut};
+    use super::{
+        Walk, WalkMut, walk, walk_expressions, walk_expressions_mut, walk_mut, walk_relations_mut,
+        walk_statements_mut,
+    };
 
     const SQL: &str = "SELECT a + 1 FROM t JOIN u ON t.x = u.x WHERE b IN (SELECT c FROM v) \
                        GROUP BY a ORDER BY a DESC";
@@ -577,6 +581,22 @@ mod tests {
         assert_eq!(expressions(&join), ["a.x = b.x", "a.x", "b.x"]);
     }
 
+    /// Records each node it is handed, and breaks with the number of records
+    /// once it holds `limit` of them.
+    fn recording<T: ToString>(
+        limit: Option<usize>,
+        seen: &mut Vec<String>,
+    ) -> impl FnMut(&T) -> ControlFlow<usize> {
+        move |node| {
+            seen.push(node.to_string());
+            if limit == Some(seen.len()) {
+                ControlFlow::Break(seen.len())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
     /// Records each node it is handed, then rewrites it with `rewrite`, and
     /// breaks with the number of records once it holds `limit` of them.
     fn rewriting<T: ToString>(
@@ -584,14 +604,68 @@ mod tests {
         seen: &mut Vec<String>,
         rewrite: impl Fn(&mut T),
     ) -> impl FnMut(&mut T) -> ControlFlow<usize> {
+        let mut record = recording(limit, seen);
         move |node| {
-            seen.push(node.to_string());
+            let flow = record(node);
             rewrite(node);
-            if limit == Some(seen.len()) {
-                ControlFlow::Break(seen.len())
-            } else {
-                ControlFlow::Continue(())
+            flow
+        }
+    }
+
+    #[test]
+    fn walk_expressions_meets_what_visit_expressions_meets() {
+        let statements = Parser::parse_sql(&GenericDialect {}, SQL).expect("the query parses");
+        for limit in [None, Some(1), Some(5)] {
+            let mut direct = Vec::new();
+            let direct_flow = visit_expressions(&statements, recording(limit, &mut direct));
+            let mut walked = Vec::new();
+            let walked_flow = walk_expressions(&statements, recording(limit, &mut walked));
+
+            if limit.is_none() {
+                assert_eq!(
+                    direct,
+                    [
+                        "a + 1",
+                        "a",
+                        "1",
+                        "t.x = u.x",
+                        "t.x",
+                        "u.x",
+                        "b IN (SELECT c FROM v)",
+                        "b",
+                        "c",
+                        "a",
+                        "a"
+                    ],
+                    "expressions are met outermost first"
+                );
             }
+            assert_eq!((walked_flow, walked), (direct_flow, direct));
+        }
+    }
+
+    #[test]
+    fn walk_expressions_mut_rewrites_what_visit_expressions_mut_rewrites() {
+        let statements = Parser::parse_sql(&GenericDialect {}, SQL).expect("the query parses");
+        let nest = |expression: &mut Expr| {
+            let inner = core::mem::replace(expression, Expr::Identifier(Ident::new("")));
+            *expression = Expr::Nested(Box::new(inner));
+        };
+        for limit in [None, Some(1), Some(5)] {
+            let mut direct_statements = statements.clone();
+            let mut direct = Vec::new();
+            let direct_flow =
+                visit_expressions_mut(&mut direct_statements, rewriting(limit, &mut direct, nest));
+            let mut walked_statements = statements.clone();
+            let mut walked = Vec::new();
+            let walked_flow =
+                walk_expressions_mut(&mut walked_statements, rewriting(limit, &mut walked, nest));
+
+            assert_eq!(direct.len(), limit.unwrap_or(11), "the query holds eleven expressions");
+            assert_eq!(
+                (walked_flow, walked, walked_statements),
+                (direct_flow, direct, direct_statements)
+            );
         }
     }
 
